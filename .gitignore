@@ -1,0 +1,17 @@
+# No plaintext VPN configuration or secret material.
+*.nmconnection
+*.ovpn
+*.conf.private
+*.key
+*.pem
+*.p12
+*.pfx
+*.secret
+*.password
+.env
+.env.*
+profiles.tar
+profiles.tar.gz
+.profiles.tar.gpg.*
+decrypted/
+restore/

@@ -1,0 +1,438 @@
+#!/usr/bin/env bash
+# Reversible NetworkManager double-hop helper for SHT22 / VS11.65.6 -> ws-bkk.
+set -Eeuo pipefail
+
+BASE=ws-bkk
+CHAIN=vpn-chain-ws
+WSDEV=ws-chain
+HOST=bkk-415-wg.whiskergalaxy.com
+PORT=443
+DNS=10.255.255.3
+OUTER_TABLE=55021
+INNER_TABLE=55022
+MARK=55022
+P_GUARD=8998
+P_FIRST_MARK=8999
+P_FIRST=9000
+P_ENDPOINT=9005
+P_MARK=9010
+P_DNS=9011
+P_LOCAL=9012
+P_EXIT=9020
+P_PRI_BLOCK=9021
+PRI_VM_TABLE=55023
+PRI_VM_NET=192.168.150.0/24
+PRI_VM_DEV=virbr-bmtest
+PRI_VM_SRC=192.168.150.1
+P_PRI_VM=9012
+PRI_DEV=tun0
+PRI_GW=192.168.233.1
+PRI_ENDPOINT=77.238.123.142
+PRI_DNS=10.20.50.111
+PRI_GITLAB=192.168.150.3
+PRI_SSH=10.20.50.35
+# Quoted explicitly: these are systemd-resolved routing-only domain names.
+PRI_DOMAINS=("~abanicon.com" "~abanchange.me" "~abansite.com" "~abantether.com")
+PRI_EXTRA_IPS=(10.20.50.34 10.20.50.36 10.20.50.37 10.20.50.38 10.20.50.39 10.20.50.43 185.143.233.235 185.143.234.235)
+# 36/30 covers exactly the four observed 36-39 addresses.
+PRI_EXTRA_ROUTES=(10.20.50.34/32 10.20.50.36/30 10.20.50.43/32 185.143.233.235/32 185.143.234.235/32)
+PRI_EXTRA_PRIORITIES=(9001 9002 9003 9004 9009)
+PRI_HOSTS=(repo.abanicon.com bridge.abanicon.com abanchange.me auths.abanchange.me abansite.com abantether.com abanicon.com)
+LOCAL_RANGES=(172.16.0.0/12 192.168.0.0/16 10.0.0.0/8 100.64.0.0/10)
+STATE=/run/vpn-chain-helper
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'vpn-chain: %s\n' "$*" >&2; exit 1; }
+usage() { say 'Usage: vpn-chain start {SHT22|VS11.65.6|pri} | stop [--all] | status'; }
+case ${1:-} in start|stop|status) ;; *) usage; exit 2;; esac
+if (( EUID != 0 )); then exec sudo -- "$(realpath "$0")" "$@"; fi
+for cmd in nmcli ip wg getent awk flock resolvectl; do command -v "$cmd" >/dev/null || die "Missing command: $cmd"; done
+umask 077
+mkdir -p "$STATE"
+exec 9>"$STATE/lock"
+flock -n 9 || die 'Another vpn-chain command is running.'
+
+active() { nmcli -g UUID connection show --active | grep -Fxq -- "$1"; }
+uuid_of() { nmcli -g connection.uuid connection show id "$1"; }
+route_dev() { local -a extra=(); [[ -z ${3:-} ]] || extra=(mark "$3"); ip "$1" route get "$2" "${extra[@]}" | awk '{for(i=1;i<NF;i++) if($i=="dev") {print $(i+1);exit}}'; }
+put() { printf '%s\n' "$2" > "$STATE/$1"; }
+get() { if [[ -f $STATE/$1 ]]; then cat "$STATE/$1"; fi; }
+
+pri_check_host_ips() {
+  local host addr allowed addresses ip
+  for host in "${PRI_HOSTS[@]}"; do
+    addresses=$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u) || addresses=
+    # The apex of abanicon.com currently has no IPv4 result. Its configured
+    # GitLab and SSH hosts are checked separately and must resolve.
+    if [[ -z $addresses ]]; then
+      [[ $host == abanicon.com ]] && continue
+      die "Company hostname $host did not resolve."
+    fi
+    while IFS= read -r addr; do
+      allowed=no
+      for ip in "$PRI_GITLAB" "$PRI_SSH" "$PRI_DNS" "${PRI_EXTRA_IPS[@]}"; do
+        if [[ $addr == "$ip" ]]; then allowed=yes; break; fi
+      done
+      [[ $allowed == yes ]] || die "Company hostname $host returned unconfigured IPv4 address $addr; review company routes."
+    done <<< "$addresses"
+  done
+}
+
+pri_add_rules() {
+  local fam=$1 rule file
+  local -a args
+  file="$STATE/pri_rules${fam#-}"
+  for rule in "${@:2}"; do
+    read -r -a args <<< "$rule"
+    printf '%s\n' "$rule" >> "$file"
+    ip "$fam" rule add "${args[@]}"
+  done
+}
+
+pri_remove_rules() {
+  local fam=$1 rule file priority remaining
+  local -a args
+  file="$STATE/pri_rules${fam#-}"
+  [[ -f $file ]] || return 0
+  while IFS= read -r rule; do
+    read -r -a args <<< "$rule"
+    ip "$fam" rule del "${args[@]}" 2>/dev/null || true
+    priority=${args[1]}
+    remaining=$(ip "$fam" rule show) || return 1
+    if awk -F: -v p="$priority" '$1+0==p {found=1} END{exit !found}' <<< "$remaining"; then
+      say "Warning: policy priority $priority still exists; retaining cleanup state."
+      return 1
+    fi
+  done < "$file"
+}
+
+cleanup() {
+  local all=${1:-no} uuid dev first started failed=0 gateway mode
+  uuid=$(get chain_uuid); if [[ -z $uuid && $(get chain_owned) == yes ]]; then uuid=$(uuid_of "$CHAIN" 2>/dev/null || true); fi; dev=$(get first_dev); first=$(get first_uuid); started=$(get first_started)
+  if [[ -n $uuid ]] && nmcli connection show uuid "$uuid" >/dev/null 2>&1; then
+    if active "$uuid"; then nmcli connection down uuid "$uuid" || return 1; fi
+    nmcli connection delete uuid "$uuid" || return 1
+  fi
+  gateway=$(get pri_gateway); mode=$(get first_name)
+  # Restore Pritunl's captured DNS configuration only on the same link.
+  if [[ $mode == pri && $(get pri_dns_owned) == yes && -n $dev && -r /sys/class/net/$dev/ifindex ]] &&
+     [[ $(cat "/sys/class/net/$dev/ifindex") == "$(get pri_ifindex)" ]]; then
+    resolvectl dns "$dev" "$PRI_DNS" || return 1
+    resolvectl domain "$dev" '~.' || return 1
+    resolvectl default-route "$dev" yes || return 1
+  fi
+  if [[ $mode == pri ]]; then
+    pri_remove_rules -4 || return 1
+    pri_remove_rules -6 || return 1
+  fi
+  if [[ $(get pri_vm_owned) == yes ]]; then
+    ip -4 route del "$PRI_VM_NET" dev "$PRI_VM_DEV" table "$PRI_VM_TABLE" metric 10 2>/dev/null || true
+    ip -4 route del unreachable default table "$PRI_VM_TABLE" metric 32767 2>/dev/null || true
+    if [[ -n $(ip -4 route show table "$PRI_VM_TABLE" 2>/dev/null || true) ]]; then
+      say "Warning: VM routing table $PRI_VM_TABLE contains remaining routes."
+      failed=1
+    fi
+  fi
+  # Delete only rules/routes we own, never flush a routing table or firewall.
+  if [[ $(get guard_owned) == yes ]]; then
+    ip -4 rule del priority "$P_GUARD" fwmark "$MARK" table "$OUTER_TABLE" 2>/dev/null || true
+    ip -6 rule del priority "$P_GUARD" fwmark "$MARK" table "$OUTER_TABLE" 2>/dev/null || true
+  fi
+  if [[ $(get outer_owned) == yes ]]; then
+    if [[ -n $dev ]] && ip link show dev "$dev" >/dev/null 2>&1; then
+      if [[ -n $gateway ]]; then
+        ip -4 route del default via "$gateway" dev "$dev" table "$OUTER_TABLE" metric 10 2>/dev/null || true
+      else
+        ip -4 route del default dev "$dev" table "$OUTER_TABLE" metric 10 2>/dev/null || true
+      fi
+    fi
+    ip -4 route del unreachable default table "$OUTER_TABLE" metric 32767 2>/dev/null || true
+    ip -6 route del unreachable default table "$OUTER_TABLE" metric 32767 2>/dev/null || true
+    if [[ -n $(ip -4 route show table "$OUTER_TABLE" 2>/dev/null || true) || -n $(ip -6 route show table "$OUTER_TABLE" 2>/dev/null || true) ]]; then
+      say "Warning: table $OUTER_TABLE contains remaining routes; leaving them untouched." >&2
+      failed=1
+    fi
+  fi
+  if [[ -n $first && ( $all == yes || ( $all == rollback && $started == yes ) ) ]] && active "$first"; then
+    nmcli connection down uuid "$first" || return 1
+  fi
+  if [[ -n $uuid ]]; then resolvectl flush-caches || say "Warning: DNS cache could not be flushed." >&2; fi
+  if [[ $failed == 0 ]]; then rm -f -- "$STATE"/{chain_uuid,chain_owned,guard_owned,first_dev,first_uuid,first_started,first_name,outer_owned,pri_gateway,pri_ifindex,pri_dns_owned,pri_rules4,pri_rules6,pri_vm_owned}; fi
+  return "$failed"
+}
+
+case $1 in
+status)
+  say 'Active NetworkManager connections:'
+  nmcli -f NAME,TYPE,DEVICE connection show --active
+  if [[ -n $(get chain_uuid) ]] && active "$(get chain_uuid)"; then
+    say "Chain: $(get first_name) -> $BASE"
+    if [[ $(get first_name) == pri ]]; then
+      say 'Company routes (Pritunl):'
+      for addr in "$PRI_GITLAB" "$PRI_SSH" "$PRI_DNS" "${PRI_EXTRA_IPS[@]}"; do ip -4 route get "$addr" || true; done
+      resolvectl status "$PRI_DEV" || true
+    fi
+    say 'Local VM routing table:'
+    ip -4 route show table "$PRI_VM_TABLE" || true
+    ip -4 route get 192.168.150.10 || true
+    say 'WireGuard handshake and transfer:'
+    wg show "$WSDEV" latest-handshakes
+    wg show "$WSDEV" transfer
+    say 'IPv4 / IPv6 exit routing:'
+    ip -4 route get 1.1.1.1 || true
+    ip -6 route get 2606:4700:4700::1111 || true
+    if command -v resolvectl >/dev/null; then resolvectl status "$WSDEV" || true; fi
+    if command -v curl >/dev/null; then
+      printf "Public IPv4 (via Windscribe): "
+      curl -4 --interface "$WSDEV" --max-time 8 -fsS https://api.ipify.org || true
+      printf "\n"
+    fi
+  else say 'Chain is not active.'; fi
+  exit 0 ;;
+stop)
+  [[ $# -le 2 && ( $# == 1 || ${2:-} == --all ) ]] || die 'Use stop or stop --all.'
+  if [[ ! -f $STATE/first_uuid ]]; then say 'No chain-managed session to stop.'; exit 0; fi
+  if [[ $(get first_name) == pri ]]; then
+    cleanup no
+    say 'Windscribe stopped. Manually connected Pritunl was not disconnected.'
+    exit 0
+  fi
+  if [[ ${2:-} == --all ]]; then cleanup yes; say 'Chain and its first hop stopped.'
+  else
+    # Keep the first-hop identity so a subsequent stop --all still works.
+    first=$(get first_uuid); name=$(get first_name)
+    cleanup no
+    put first_uuid "$first"; put first_name "$name"
+    say "Chain stopped. $name remains in its previous connected state."
+  fi
+  exit 0 ;;
+esac
+
+[[ $# == 2 && ( $2 == SHT22 || $2 == VS11.65.6 || $2 == pri ) ]] || die 'Choose SHT22, VS11.65.6 or pri.'
+FIRST=$2
+first_uuid=
+if [[ $FIRST != pri ]]; then
+  first_uuid=$(uuid_of "$FIRST") || die "Profile $FIRST not found."
+fi
+base_uuid=$(uuid_of "$BASE") || die "Profile $BASE not found."
+[[ $(nmcli -g connection.autoconnect connection show uuid "$base_uuid") == no ]] || die "First run: nmcli connection modify $BASE connection.autoconnect no"
+[[ $(nmcli -g connection.type connection show uuid "$base_uuid") == wireguard ]] || die "$BASE is not WireGuard."
+if [[ -f $STATE/chain_uuid || -f $STATE/chain_owned || -f $STATE/guard_owned || -f $STATE/outer_owned || $(get first_name) == pri ]]; then die 'An existing chain session needs stopping first: vpn-chain stop'; fi
+if active "$base_uuid"; then die "Disconnect normal $BASE first."; fi
+if nmcli connection show id "$CHAIN" >/dev/null 2>&1 || ip link show dev "$WSDEV" >/dev/null 2>&1; then die "Reserved profile/interface $CHAIN/$WSDEV already exists; refusing to overwrite it."; fi
+for other in SHT22 VS11.65.6; do
+  [[ $other == "$FIRST" ]] && continue
+  other_uuid=$(uuid_of "$other" 2>/dev/null || true)
+  [[ -z $other_uuid ]] || ! active "$other_uuid" || die "Disconnect $other before starting $FIRST."
+done
+# Fail before making changes if a VPN or administrator owns these resources.
+for fam in -4 -6; do
+  rules=$(ip "$fam" rule show)
+  if awk -F: '$1+0>0 && $1+0<=9020 {found=1} END{exit !found}' <<< "$rules"; then die "Existing high-priority $fam policy rules; refusing to override them."; fi
+  if grep -Eq "(lookup|table) ($OUTER_TABLE|$INNER_TABLE)( |$)|fwmark (0x[dD]6[eE][eE]|$MARK)(/| |$)" <<< "$rules"; then die 'Reserved routing table or mark is already in use.'; fi
+  for table in "$OUTER_TABLE" "$INNER_TABLE"; do
+    [[ -z $(ip "$fam" route show table "$table" 2>/dev/null || true) ]] || die "Routing table $table is already in use."
+  done
+done
+put first_uuid "$first_uuid"; put first_name "$FIRST"; put first_started no
+committed=no
+rollback() { rc=$?; trap - EXIT; if [[ $committed != yes ]]; then say 'Rolling back unfinished chain...' >&2; cleanup rollback || say 'Cleanup incomplete; run vpn-chain stop --all.' >&2; fi; exit "$rc"; }
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [[ $FIRST != pri ]] && ! active "$first_uuid"; then
+  put first_started yes
+  nmcli --ask connection up uuid "$first_uuid"
+fi
+# Resolve the Windscribe endpoint using the active first-hop network.
+ws_ip=$(getent ahostsv4 "$HOST" | awk 'NR==1 {ip=$1} END{print ip}')
+[[ -n $ws_ip ]] || die 'Cannot resolve the Windscribe IPv4 endpoint.'
+first_dev=$(route_dev -4 "$ws_ip")
+[[ -n $first_dev ]] || die 'No route to Windscribe.'
+first_mark=
+if [[ $FIRST == pri ]]; then
+  [[ $first_dev == "$PRI_DEV" ]] || die "Connect Pritunl manually first; expected $PRI_DEV, got $first_dev."
+  [[ $(ip -4 route get "$ws_ip" | awk '{for(i=1;i<NF;i++) if($i=="via") {print $(i+1);exit}}') == "$PRI_GW" ]] ||
+    die 'Pritunl gateway changed; refusing to guess.'
+  first_ip=$PRI_ENDPOINT; first_fam=-4; prefix=32
+  [[ -n $(ip -4 route show table main exact "$first_ip/32") ]] || die 'Expected Pritunl endpoint host route is missing.'
+  for addr in "$PRI_GITLAB" "$PRI_SSH" "$PRI_DNS" "${PRI_EXTRA_IPS[@]}"; do
+    current_dev=$(route_dev -4 "$addr")
+    # GitLab overlaps the VM subnet; the explicit company rule will win
+    # after start. Other company IPs must already use Pritunl.
+    [[ $current_dev == "$PRI_DEV" || ( $addr == "$PRI_GITLAB" && $current_dev == "$PRI_VM_DEV" ) ]] ||
+      die "Company destination $addr is not currently routed through Pritunl."
+  done
+  [[ $(getent ahostsv4 repo.abanicon.com | awk '{print $1}' | sort -u) == "$PRI_GITLAB" ]] || die 'GitLab address changed; review pri configuration.'
+  [[ $(getent ahostsv4 bridge.abanicon.com | awk '{print $1}' | sort -u) == "$PRI_SSH" ]] || die 'SSH bridge address changed; review pri configuration.'
+  pri_check_host_ips
+  [[ $(resolvectl dns "$PRI_DEV" | sed 's/^[^:]*: *//') == "$PRI_DNS" ]] || die 'Pritunl DNS changed; review pri configuration.'
+  [[ $(resolvectl domain "$PRI_DEV" | sed 's/^[^:]*: *//') == '~.' ]] || die 'Pritunl DNS routing domain changed; review pri configuration.'
+  [[ $(resolvectl default-route "$PRI_DEV" | sed 's/^[^:]*: *//') == yes ]] || die 'Pritunl default DNS state changed; review pri configuration.'
+  put pri_gateway "$PRI_GW"
+  put pri_ifindex "$(cat "/sys/class/net/$PRI_DEV/ifindex")"
+elif [[ $FIRST == SHT22 ]]; then
+  kind=$(nmcli -g GENERAL.TYPE device show "$first_dev")
+  [[ $kind == tun ]] || die "Expected an OpenVPN tunnel, got $first_dev ($kind)."
+  first_ip=94.182.159.22; first_fam=-4; prefix=32
+else
+  kind=$(nmcli -g GENERAL.TYPE device show "$first_dev")
+  [[ $kind == wireguard ]] || die "Expected a WireGuard tunnel, got $first_dev ($kind)."
+  [[ $(nmcli -g GENERAL.CONNECTION device show "$first_dev") == "$FIRST" ]] || die 'Route goes through a different WireGuard profile.'
+  endpoint=$(wg show "$first_dev" endpoints | awk 'NR==1 {v=$2} END{if(NR==1) print v}')
+  [[ -n $endpoint && $endpoint != '(none)' ]] || die 'First hop must have exactly one configured peer endpoint.'
+  if [[ $endpoint == \[* ]]; then first_ip=${endpoint#\[}; first_ip=${first_ip%%\]*}; first_fam=-6; prefix=128
+  else first_ip=${endpoint%:*}; first_fam=-4; prefix=32; fi
+  first_mark=$(wg show "$first_dev" fwmark)
+  [[ $first_mark != off ]] || first_mark=
+  [[ $first_mark != 0xd6ee ]] || die 'First WireGuard hop already uses the reserved mark.'
+fi
+[[ $first_ip != "$ws_ip" ]] || die 'First and second VPN endpoints collide.'
+first_outer_dev=$(route_dev "$first_fam" "$first_ip" "$first_mark")
+[[ -n $first_outer_dev && $first_outer_dev != "$first_dev" && $first_outer_dev != "$WSDEV" ]] || die 'First-hop server does not have a safe underlay route.'
+put first_dev "$first_dev"
+if [[ $FIRST == pri ]]; then
+  for fam in -4 -6; do
+    [[ -z $(ip "$fam" rule show | awk -F: -v p="$P_PRI_BLOCK" '$1+0==p') ]] || die "Reserved pri fail-closed priority $P_PRI_BLOCK is in use."
+  done
+  # Preserve only actual local LAN/bridge networks, not Pritunl's /1 defaults.
+  local_routes=$(ip -4 route show table main scope link)
+  mapfile -t pri_local < <(awk -v underlay="$first_outer_dev" -v vm="$PRI_VM_NET" '
+    $1 ~ /^[0-9.]+\/[0-9]+$/ {
+      if ($1==vm) next
+      for (i=1;i<NF;i++) if ($i=="dev" &&
+        ($(i+1)==underlay || $(i+1) ~ /^(br-|docker|virbr)/)) {print $1;break}
+    }' <<< "$local_routes" | sort -u)
+  (( ${#pri_local[@]} <= P_EXIT-P_PRI_VM-1 )) || die 'Too many local subnets for reserved pri rule priorities.'
+fi
+# Check the first connection did not allocate our reserved tables/priorities.
+for fam in -4 -6; do
+  rules=$(ip "$fam" rule show)
+  if awk -F: '$1+0>0 && $1+0<=9020 {found=1} END{exit !found}' <<< "$rules"; then die 'First VPN installed conflicting policy rules.'; fi
+  for table in "$OUTER_TABLE" "$INNER_TABLE"; do
+    [[ -z $(ip "$fam" route show table "$table" 2>/dev/null || true) ]] || die "First VPN uses reserved table $table.";
+  done
+done
+# All modes reserve the VM subnet, without relying on main-table routes.
+# The unreachable fallback blocks VPN leakage when the bridge is unavailable.
+# In pri mode, the higher-priority GitLab /32 still goes through Pritunl.
+[[ -z $(ip -4 route show table "$PRI_VM_TABLE" 2>/dev/null || true) ]] || die "VM table $PRI_VM_TABLE already in use."
+if ip -4 rule show | grep -Eq "(lookup|table) $PRI_VM_TABLE( |$)"; then die "VM table $PRI_VM_TABLE already referenced."; fi
+put pri_vm_owned yes
+ip -4 route add unreachable default table "$PRI_VM_TABLE" metric 32767
+if ip -4 addr show dev "$PRI_VM_DEV" 2>/dev/null | grep -Fq "inet $PRI_VM_SRC/24 "; then
+  if ! ip -4 route add "$PRI_VM_NET" dev "$PRI_VM_DEV" src "$PRI_VM_SRC" table "$PRI_VM_TABLE" metric 10; then
+    say "Warning: VM bridge route unavailable; VM subnet remains blocked until the chain is restarted with the bridge ready."
+  fi
+else
+  say "Warning: VM bridge $PRI_VM_DEV or expected IP is missing; VM subnet remains blocked."
+fi
+# A missing first-hop interface must not let marked Windscribe packets fall
+# through to the physical default route. The unreachable route persists.
+put outer_owned yes
+ip -4 route add unreachable default table "$OUTER_TABLE" metric 32767
+ip -6 route add unreachable default table "$OUTER_TABLE" metric 32767
+if [[ $FIRST == pri ]]; then
+  ip -4 route add default via "$PRI_GW" dev "$first_dev" onlink table "$OUTER_TABLE" metric 10
+else
+  ip -4 route add default dev "$first_dev" table "$OUTER_TABLE" metric 10
+fi
+
+put guard_owned yes
+ip -4 rule add priority "$P_GUARD" fwmark "$MARK" table "$OUTER_TABLE"
+ip -6 rule add priority "$P_GUARD" fwmark "$MARK" table "$OUTER_TABLE"
+put chain_owned yes
+nmcli connection clone --temporary uuid "$base_uuid" "$CHAIN"
+chain_uuid=$(uuid_of "$CHAIN"); put chain_uuid "$chain_uuid"
+# Keep Windscribe DNS on the exit, even if a private main-table route overlaps it.
+# Local IPv4 bypasses use only more-specific main-table routes, never its /0.
+# NM owns the original-mode rules; pri owns its rules independently.
+rules4="priority $P_ENDPOINT to $ws_ip/32 table $OUTER_TABLE, priority $P_MARK fwmark $MARK table $OUTER_TABLE, priority $P_DNS to $DNS/32 table $INNER_TABLE"
+rules4+=", priority $P_PRI_VM to $PRI_VM_NET table $PRI_VM_TABLE"
+if [[ $FIRST == pri ]]; then
+  rules4+=", priority 9006 to $PRI_GITLAB/32 table $OUTER_TABLE"
+  rules4+=", priority 9007 to $PRI_SSH/32 table $OUTER_TABLE"
+  rules4+=", priority 9008 to $PRI_DNS/32 table $OUTER_TABLE"
+  for i in "${!PRI_EXTRA_ROUTES[@]}"; do
+    rules4+=", priority ${PRI_EXTRA_PRIORITIES[i]} to ${PRI_EXTRA_ROUTES[i]} table $OUTER_TABLE"
+  done
+  for i in "${!pri_local[@]}"; do
+    rules4+=", priority $((P_PRI_VM+1+i)) to ${pri_local[i]} table 254 suppress_prefixlength 1"
+  done
+else
+  for i in "${!LOCAL_RANGES[@]}"; do
+    rules4+=", priority $((P_PRI_VM+1+i)) to ${LOCAL_RANGES[i]} table 254 suppress_prefixlength 0"
+  done
+fi
+rules4+=", priority $P_EXIT from all table $INNER_TABLE"
+rules6="priority $P_MARK fwmark $MARK table $OUTER_TABLE, priority $P_EXIT from all table $INNER_TABLE"
+if [[ $first_fam == -4 ]]; then rules4="priority $P_FIRST to $first_ip/$prefix table 254, $rules4"
+else rules6="priority $P_FIRST to $first_ip/$prefix table 254, $rules6"; fi
+if [[ -n $first_mark ]]; then
+  rules4="priority $P_FIRST_MARK fwmark $first_mark table 254, $rules4"
+  rules6="priority $P_FIRST_MARK fwmark $first_mark table 254, $rules6"
+fi
+if [[ $FIRST == pri ]]; then
+  # Persist independently of NM to block fallback if Windscribe disappears.
+  IFS=',' read -r -a pri4 <<< "$rules4"
+  IFS=',' read -r -a pri6 <<< "$rules6"
+  pri_add_rules -4 "${pri4[@]}" "priority $P_PRI_BLOCK unreachable"
+  pri_add_rules -6 "${pri6[@]}" "priority $P_PRI_BLOCK unreachable"
+  rules4=; rules6=
+fi
+nmcli connection modify --temporary uuid "$chain_uuid" \
+  connection.autoconnect no connection.interface-name "$WSDEV" \
+  wireguard.fwmark "$MARK" wireguard.ip4-auto-default-route no wireguard.ip6-auto-default-route no \
+  wireguard.peer-routes yes wireguard.mtu 1280 \
+  ipv4.never-default no ipv6.never-default no ipv4.route-table "$INNER_TABLE" ipv6.route-table "$INNER_TABLE" \
+  ipv4.routing-rules "$rules4" ipv6.routing-rules "$rules6" \
+  ipv4.dns "$DNS" ipv4.dns-search '~.' ipv4.dns-priority -2147483648 ipv4.ignore-auto-dns yes \
+  ipv6.dns-priority -2147483648 ipv6.ignore-auto-dns yes
+nmcli connection up uuid "$chain_uuid"
+peer=$(wg show "$WSDEV" peers)
+[[ -n $peer && $peer != *$'\n'* ]] || die 'Windscribe must have one peer.'
+wg set "$WSDEV" peer "$peer" endpoint "$ws_ip:$PORT"
+[[ $(route_dev -4 "$ws_ip" "$MARK") == "$first_dev" ]] || die 'Windscribe endpoint routing did not pass through the first hop.'
+[[ $(route_dev "$first_fam" "$first_ip" "$first_mark") == "$first_outer_dev" ]] || die 'First-hop underlay route changed unexpectedly.'
+[[ $(route_dev -4 1.1.1.1) == "$WSDEV" ]] || die 'IPv4 traffic does not route through Windscribe.'
+[[ $(route_dev -4 "$DNS") == "$WSDEV" ]] || die 'Windscribe DNS routing does not use the exit tunnel.'
+[[ $(route_dev -6 2606:4700:4700::1111) == "$WSDEV" ]] || die 'IPv6 traffic does not route through Windscribe.'
+# Omarchy's global NetworkManager DNS can override a connection profile.
+# Configure systemd-resolved on the temporary link directly. The per-link
+# settings disappear when NetworkManager removes the interface on stop.
+resolvectl dns "$WSDEV" "$DNS"
+resolvectl domain "$WSDEV" '~.'
+resolvectl default-route "$WSDEV" yes
+resolvectl dnsovertls "$WSDEV" no
+if [[ $FIRST == pri ]]; then
+  put pri_dns_owned yes
+  resolvectl dns "$PRI_DEV" "$PRI_DNS"
+  resolvectl domain "$PRI_DEV" "${PRI_DOMAINS[@]}"
+  resolvectl default-route "$PRI_DEV" no
+  for addr in "$PRI_GITLAB" "$PRI_SSH" "$PRI_DNS" "${PRI_EXTRA_IPS[@]}"; do
+    [[ $(route_dev -4 "$addr") == "$PRI_DEV" ]] || die "Company destination $addr escaped Pritunl."
+  done
+  for domain in "${PRI_DOMAINS[@]}"; do
+    resolvectl domain "$PRI_DEV" | grep -Fq -- "$domain" || die "Company DNS route $domain did not apply."
+  done
+  resolvectl dns "$PRI_DEV" | grep -Fq -- "$PRI_DNS" || die 'Company DNS server did not apply.'
+fi
+resolvectl flush-caches
+resolvectl dns "$WSDEV" | grep -Fq -- "$DNS" || die 'Windscribe DNS did not apply.'
+resolvectl domain "$WSDEV" | grep -Fq -- '~.' || die 'Windscribe DNS route did not apply.'
+if [[ $FIRST == pri ]]; then
+  [[ $(getent ahostsv4 repo.abanicon.com | awk '{print $1}' | sort -u) == "$PRI_GITLAB" ]] || die 'GitLab failed after split DNS.'
+  [[ $(getent ahostsv4 bridge.abanicon.com | awk '{print $1}' | sort -u) == "$PRI_SSH" ]] || die 'SSH bridge failed after split DNS.'
+  pri_check_host_ips
+fi
+# Send a few probe packets solely through the configured chain and confirm a handshake.
+for i in {1..12}; do
+  ping -c 1 -W 1 -I "$WSDEV" "$DNS" >/dev/null 2>&1 || true
+  latest=$(wg show "$WSDEV" latest-handshakes | awk 'NR==1 {print $2}')
+  if [[ $latest =~ ^[0-9]+$ ]] && (( latest > 0 )); then break; fi
+  sleep 1
+done
+[[ $latest =~ ^[0-9]+$ ]] && (( latest > 0 )) || die 'Windscribe did not establish a handshake; restoring previous network.'
+committed=yes
+say "Connected: $FIRST -> Windscribe ($WSDEV). DNS configured: $DNS"
+say 'Run vpn-chain status to inspect routing/DNS; vpn-chain stop to return to the first hop.'
